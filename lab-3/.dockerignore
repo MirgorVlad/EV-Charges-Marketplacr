@@ -1,0 +1,5 @@
+**/target
+demo
+infra
+*.md
+docker-compose.yml
