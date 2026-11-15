@@ -1,13 +1,14 @@
 package ua.evcharge.lib.db;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
+import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,7 +17,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -27,14 +28,18 @@ import ua.evcharge.lib.Messaging.EventBus;
 
 /**
  * Schema migration, transactional outbox with its relay, and the inbox of idempotent consumers.
- * Active only in services that have JDBC on the classpath.
+ * Data access goes through Spring Data JDBC repositories; only the DDL migration uses {@link
+ * JdbcTemplate}, since Spring Data does not run schema scripts. Active only in services that have
+ * Spring Data JDBC on the classpath.
  */
 @Component
 @EnableScheduling
-@ConditionalOnClass(name = "org.springframework.jdbc.core.simple.JdbcClient")
+@ConditionalOnClass(name = "org.springframework.data.jdbc.repository.config.EnableJdbcRepositories")
 public class Database {
 
   private static final Logger log = LoggerFactory.getLogger("db");
+
+  private static final TypeReference<LinkedHashMap<String, Object>> MAP = new TypeReference<>() {};
 
   private static final String COMMON_SCHEMA =
       """
@@ -54,7 +59,9 @@ public class Database {
       );
       """;
 
-  private final JdbcClient jdbc;
+  private final JdbcTemplate ddl;
+  private final OutboxRepository outbox;
+  private final InboxRepository inbox;
   private final TransactionTemplate tx;
   private final EventBus bus;
   private final ObjectMapper json;
@@ -62,19 +69,29 @@ public class Database {
   /** Last relay error, so a broker outage is logged once and not every 300 ms. */
   private volatile String relayError;
 
-  public Database(JdbcClient jdbc, TransactionTemplate tx, EventBus bus, ObjectMapper json) {
-    this.jdbc = jdbc;
+  public Database(
+      JdbcTemplate ddl,
+      OutboxRepository outbox,
+      InboxRepository inbox,
+      TransactionTemplate tx,
+      EventBus bus,
+      ObjectMapper json) {
+    this.ddl = ddl;
+    this.outbox = outbox;
+    this.inbox = inbox;
     this.tx = tx;
     this.bus = bus;
     this.json = json;
   }
 
-  public JdbcClient jdbc() {
-    return jdbc;
+  /** Current time at PostgreSQL {@code timestamptz} precision (microseconds). */
+  public static Instant now() {
+    return Instant.now().truncatedTo(ChronoUnit.MICROS);
   }
 
-  public TransactionTemplate tx() {
-    return tx;
+  /** Entity or record as a {@code snake_case} map, e.g. to add fields to a response or event. */
+  public Map<String, Object> toMap(Object value) {
+    return json.convertValue(value, MAP);
   }
 
   @PostConstruct
@@ -84,25 +101,24 @@ public class Database {
     tx.executeWithoutResult(
         s -> {
           // Replicas start together; the advisory lock serialises their DDL.
-          jdbc.sql("SELECT pg_advisory_xact_lock(424242)").query().singleRow();
-          jdbc.sql(COMMON_SCHEMA + schema).update();
+          ddl.execute("SELECT pg_advisory_xact_lock(424242)");
+          ddl.execute(COMMON_SCHEMA + schema);
         });
     log.info("schema ready");
   }
 
-  /** Writes the event to the outbox in the caller's transaction; returns the event id. */
-  public String addEvent(String type, Map<String, Object> data) {
-    String id = UUID.randomUUID().toString();
+  /**
+   * Writes the event to the outbox in the caller's transaction; returns the event id. {@code data}
+   * is a map or an entity, serialized to JSON in {@code snake_case}.
+   */
+  public String addEvent(String type, Object data) {
+    UUID id = UUID.randomUUID();
     try {
-      jdbc.sql(
-              "INSERT INTO outbox (id, event_type, payload, occurred_at) VALUES (?::uuid, ?,"
-                  + " ?::jsonb, now())")
-          .params(id, type, json.writeValueAsString(data))
-          .update();
+      outbox.append(id, type, json.writeValueAsString(data));
     } catch (JsonProcessingException e) {
       throw new IllegalStateException(e);
     }
-    return id;
+    return id.toString();
   }
 
   /**
@@ -110,25 +126,11 @@ public class Database {
    * handler rolls the record back and the retry processes the message again.
    */
   public boolean firstTime(Envelope message) {
-    return jdbc.sql(
-                "INSERT INTO processed_messages (message_id, message_type) VALUES (?::uuid, ?) ON"
-                    + " CONFLICT DO NOTHING")
-            .params(message.messageId(), message.type())
-            .update()
-        == 1;
+    return inbox.markProcessed(UUID.fromString(message.messageId()), message.type());
   }
 
-  public List<Map<String, Object>> outboxRows(String key, String value) {
-    return jdbc
-        .sql(
-            "SELECT id, event_type, occurred_at, published_at FROM outbox WHERE payload ->> ? = ?"
-                + " ORDER BY occurred_at, event_type")
-        .params(key, value)
-        .query()
-        .listOfRows()
-        .stream()
-        .map(Database::row)
-        .toList();
+  public List<OutboxEvent.Entry> outboxRows(String key, String value) {
+    return outbox.findByPayloadField(key, value);
   }
 
   /**
@@ -141,36 +143,12 @@ public class Database {
       Integer sent =
           tx.execute(
               s -> {
-                List<Envelope> batch = new ArrayList<>();
-                List<String> ids = new ArrayList<>();
-                jdbc.sql(
-                        "SELECT id, event_type, payload::text AS payload, occurred_at FROM outbox"
-                            + " WHERE published_at IS NULL ORDER BY occurred_at LIMIT 50 FOR"
-                            + " UPDATE SKIP LOCKED")
-                    .query(
-                        (rs, n) -> {
-                          UUID id = rs.getObject("id", UUID.class);
-                          ids.add(id.toString());
-                          batch.add(
-                              new Envelope(
-                                  id.toString(),
-                                  rs.getString("event_type"),
-                                  rs.getTimestamp("occurred_at")
-                                      .toInstant()
-                                      .atOffset(ZoneOffset.UTC)
-                                      .toString(),
-                                  null,
-                                  readMap(rs.getString("payload"))));
-                          return id;
-                        })
-                    .list();
+                List<OutboxEvent> batch = outbox.lockUnpublished(50);
                 if (batch.isEmpty()) {
                   return 0;
                 }
-                bus.publishAll(batch);
-                jdbc.sql("UPDATE outbox SET published_at = now() WHERE id = ANY(?::uuid[])")
-                    .param(ids.toArray(new String[0]))
-                    .update();
+                bus.publishAll(batch.stream().map(this::envelope).toList());
+                outbox.markPublished(batch.stream().map(OutboxEvent::id).toList());
                 return batch.size();
               });
       if (relayError != null) {
@@ -186,27 +164,16 @@ public class Database {
     }
   }
 
-  @SuppressWarnings("unchecked")
-  private Map<String, Object> readMap(String text) {
+  private Envelope envelope(OutboxEvent e) {
     try {
-      return json.readValue(text, LinkedHashMap.class);
-    } catch (JsonProcessingException e) {
-      throw new IllegalStateException(e);
+      return new Envelope(
+          e.id().toString(),
+          e.eventType(),
+          e.occurredAt().atOffset(ZoneOffset.UTC).toString(),
+          null,
+          json.readValue(e.payload(), MAP));
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException(ex);
     }
-  }
-
-  public static Map<String, Object> row(Map<String, Object> row) {
-    Map<String, Object> out = new LinkedHashMap<>();
-    row.forEach(
-        (k, v) -> {
-          if (v instanceof Timestamp t) {
-            out.put(k, t.toInstant().atOffset(ZoneOffset.UTC).toString());
-          } else if (v instanceof UUID u) {
-            out.put(k, u.toString());
-          } else {
-            out.put(k, v);
-          }
-        });
-    return out;
   }
 }

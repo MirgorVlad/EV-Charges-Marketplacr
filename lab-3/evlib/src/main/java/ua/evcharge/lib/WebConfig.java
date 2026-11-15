@@ -52,6 +52,17 @@ public final class WebConfig {
       return body(HttpStatus.SERVICE_UNAVAILABLE, "error", e.getMessage());
     }
 
+    @ExceptionHandler(DomainException.class)
+    ResponseEntity<Map<String, Object>> domain(DomainException e) {
+      HttpStatus status =
+          switch (e.kind()) {
+            case NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case CONFLICT -> HttpStatus.CONFLICT;
+            case INVALID -> HttpStatus.UNPROCESSABLE_ENTITY;
+          };
+      return body(status, "detail", e.getMessage());
+    }
+
     @ExceptionHandler(ResponseStatusException.class)
     ResponseEntity<Map<String, Object>> status(ResponseStatusException e) {
       return body(HttpStatus.valueOf(e.getStatusCode().value()), "detail", e.getReason());

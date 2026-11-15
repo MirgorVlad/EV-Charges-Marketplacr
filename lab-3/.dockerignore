@@ -1,5 +1,5 @@
 **/target
-demo
+system-tests
 infra
 *.md
 docker-compose.yml

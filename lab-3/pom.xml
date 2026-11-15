@@ -24,6 +24,17 @@
         <module>services/notification</module>
     </modules>
 
+    <profiles>
+        <!-- End-to-end tests against the running docker compose stack:
+             mvn -P system-tests -pl system-tests test -->
+        <profile>
+            <id>system-tests</id>
+            <modules>
+                <module>system-tests</module>
+            </modules>
+        </profile>
+    </profiles>
+
     <properties>
         <java.version>17</java.version>
         <spring-cloud.version>2024.0.3</spring-cloud.version>
