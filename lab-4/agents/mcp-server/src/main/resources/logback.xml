@@ -1,0 +1,10 @@
+<configuration>
+    <!-- stderr only: in stdio mode stdout carries the MCP JSON-RPC stream. -->
+    <appender name="ERR" class="ch.qos.logback.core.ConsoleAppender">
+        <target>System.err</target>
+        <encoder><pattern>%d{HH:mm:ss.SSS} %-5level [%logger{0}] %msg%n</pattern></encoder>
+    </appender>
+    <logger name="mcp" level="INFO"/>
+    <logger name="tools" level="INFO"/>
+    <root level="WARN"><appender-ref ref="ERR"/></root>
+</configuration>

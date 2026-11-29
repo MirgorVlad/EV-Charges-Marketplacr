@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- ЛР4: AI integration of the marketplace API (function calling, MCP, A2A). -->
+    <parent>
+        <groupId>ua.evcharge</groupId>
+        <artifactId>evcharge-parent</artifactId>
+        <version>1.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>agents</artifactId>
+    <packaging>pom</packaging>
+
+    <modules>
+        <module>agentkit</module>
+        <module>fc-client</module>
+        <module>mcp-server</module>
+        <module>booking-agent</module>
+        <module>billing-agent</module>
+    </modules>
+</project>

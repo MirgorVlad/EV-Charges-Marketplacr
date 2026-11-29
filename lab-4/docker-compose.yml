@@ -1,0 +1,175 @@
+name: evcharge
+
+x-service: &service
+  build: &build
+    context: .
+    dockerfile: services/Dockerfile
+  restart: unless-stopped
+  environment: &env
+    SPRING_CLOUD_CONSUL_HOST: consul
+    SPRING_RABBITMQ_HOST: rabbitmq
+    COMPOSE_PROJECT_NAME: evcharge
+  depends_on:
+    consul:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+  networks: [backend]
+
+services:
+  consul:
+    image: hashicorp/consul:1.19
+    command: agent -dev -client=0.0.0.0 -log-level=warn
+    ports: ["8500:8500"]
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    networks: [backend]
+
+  api-gateway:
+    image: traefik:v3.1
+    command:
+      - --entrypoints.web.address=:80
+      - --providers.consulcatalog=true
+      - --providers.consulcatalog.endpoint.address=consul:8500
+      - --providers.consulcatalog.exposedByDefault=false
+      - --providers.consulcatalog.refreshInterval=2s
+      - --api.insecure=true
+      - --accesslog=true
+      - --accesslog.format=common
+    ports:
+      - "${GATEWAY_PORT:-8080}:80"
+      - "8090:8080"
+    depends_on:
+      consul:
+        condition: service_healthy
+    networks: [backend]
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ev
+      RABBITMQ_DEFAULT_PASS: ev
+    ports: ["15672:15672"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [backend]
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+    networks: [backend]
+
+  catalog-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: catalog } }
+    image: evcharge/catalog-service:1.0
+    environment:
+      <<: *env
+      SERVICE_NAME: catalog-service
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/catalog
+      SPRING_DATASOURCE_USERNAME: catalog
+      SPRING_DATASOURCE_PASSWORD: catalog
+      TRAEFIK_RULE: PathPrefix(`/api/chargers`)
+
+  booking-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: booking } }
+    image: evcharge/booking-service:1.0
+    environment:
+      <<: *env
+      SERVICE_NAME: booking-service
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/booking
+      SPRING_DATASOURCE_USERNAME: booking
+      SPRING_DATASOURCE_PASSWORD: booking
+      TRAEFIK_RULE: PathPrefix(`/api/bookings`) || PathPrefix(`/api/trace`)
+      BOOKING_SAGA_TIMEOUT: 30s
+
+  billing-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: billing } }
+    image: evcharge/billing-service:1.0
+    environment:
+      <<: *env
+      SERVICE_NAME: billing-service
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/billing
+      SPRING_DATASOURCE_USERNAME: billing
+      SPRING_DATASOURCE_PASSWORD: billing
+      TRAEFIK_RULE: PathPrefix(`/api/quotes`) || PathPrefix(`/api/payments`)
+      BILLING_WRITE_LOCK_TIMEOUT: 12s
+
+  notification-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: notification } }
+    image: evcharge/notification-service:1.0
+    environment:
+      <<: *env
+      SERVICE_NAME: notification-service
+      TRAEFIK_RULE: PathPrefix(`/api/notifications`)
+
+  # ---- ЛР4: AI agents (not registered in Consul; they call the API through the gateway) ----
+
+  mcp-server:
+    build: { context: ., dockerfile: agents/Dockerfile, args: { AGENT: mcp-server } }
+    image: evcharge/mcp-server:1.0
+    restart: unless-stopped
+    environment: &agent-env
+      PORT: "8000"
+      EV_API_URL: http://api-gateway
+      MCP_ALLOWED_ORIGINS: http://localhost:6274,http://127.0.0.1:6274
+      MCP_MAX_WRITES: "5"
+    ports: ["8095:8000"]
+    depends_on: [api-gateway]
+    networks: [backend]
+
+  booking-agent:
+    build: { context: ., dockerfile: agents/Dockerfile, args: { AGENT: booking-agent } }
+    image: evcharge/booking-agent:1.0
+    restart: unless-stopped
+    environment: &llm-env
+      PORT: "8000"
+      EV_API_URL: http://api-gateway
+      # LLM for requests in natural language; structured skill calls work without it.
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      AGENT_MAX_TOTAL_TOKENS: "20000"
+    ports: ["9101:8000"]
+    depends_on: [api-gateway]
+    networks: [backend]
+
+  billing-agent:
+    build: { context: ., dockerfile: agents/Dockerfile, args: { AGENT: billing-agent } }
+    image: evcharge/billing-agent:1.0
+    restart: unless-stopped
+    environment:
+      <<: *llm-env
+      BOOKING_AGENT_URL: http://booking-agent:8000
+    ports: ["9102:8000"]
+    depends_on: [booking-agent]
+    networks: [backend]
+
+volumes:
+  pgdata:
+
+networks:
+  backend:
